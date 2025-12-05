@@ -1,0 +1,971 @@
+import { ChangeDetectionStrategy, Component, computed, signal, effect, OnInit } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, User } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, query, orderBy, onSnapshot, updateDoc, Firestore, Auth, setLogLevel } from 'firebase/firestore';
+
+// --- Interfaz de Datos ---
+interface ProfileData {
+  age: number | null;
+  avgCycleLength: number | null;
+}
+
+interface DailyLog {
+  id?: string;
+  date: string; // YYYY-MM-DD
+  mood: number; // 1 to 5 scale
+  worryLevel: number; // 0 to 100
+  feelingsText: string;
+  symptoms: string[];
+  symptomsNotes: string;
+}
+
+interface ChatMessage {
+  text: string;
+  isUser: boolean;
+}
+
+interface DiaryEntry {
+  id?: string;
+  date: number; // Timestamp
+  title: string;
+  content: string;
+}
+
+// Configuración de la API de Gemini (debe estar vacía)
+const apiKey = "";
+const GEMINI_MODEL = "gemini-2.5-flash-preview-09-2025";
+const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+
+@Component({
+  selector: 'app-root',
+  // Requiere CommonModule y FormsModule para directivas como @if, @for, ngModel
+  standalone: true,
+  imports: [CommonModule, FormsModule],
+  template: `
+    <!-- Estructura Principal con Estilos Pastel y Protector -->
+    <div class="min-h-screen bg-pink-50 p-4 font-sans antialiased">
+      <header class="text-center py-6">
+        <h1 class="text-4xl font-extrabold text-pink-700 tracking-wide">SofiCare</h1>
+        <p class="text-pink-500 mt-1 text-sm md:text-base">Tu espacio de apoyo, autocuidado y claridad.</p>
+        <button (click)="openHelpModal.set(true)" class="mt-4 bg-lavender-400 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-lavender-500 transition duration-300">
+          <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c0-3.111 2.788-5.61 5.955-5.61 3.327 0 6.017 2.69 6.017 6.017a4.4 4.4 0 01-4.4 4.4H13.78"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18h.01M16 12l-4 4-4-4M12 21a9 9 0 100-18 9 9 0 000 18z"></path></svg>
+          Ayuda Rápida
+        </button>
+      </header>
+
+      <!-- Indicador de Carga/Autenticación -->
+      @if (!isAuthReady()) {
+        <div class="text-center p-8 text-lavender-600">
+          <p class="animate-pulse">Cargando tu espacio seguro...</p>
+        </div>
+      } @else {
+        <main class="max-w-4xl mx-auto bg-white shadow-xl rounded-2xl overflow-hidden mb-8">
+          <!-- ID de Usuario (MANDATORIO para apps multi-usuario) -->
+          <p class="text-xs text-center p-2 bg-beige-100 text-gray-500">ID de Usuario ({{userId() ? 'Autenticado' : 'Anónimo'}}): <code class="break-all">{{userId()}}</code></p>
+          
+          <!-- Navegación Principal -->
+          <nav class="flex justify-around border-b border-pink-100 p-3 bg-white sticky top-0 z-10">
+            <button (click)="currentView.set('home')" class="nav-btn" [class.active]="currentView() === 'home'">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-10v10a1 1 0 001 1h3M12 4v7"></path></svg>
+              Inicio/Registro
+            </button>
+            <button (click)="currentView.set('chat')" class="nav-btn" [class.active]="currentView() === 'chat'">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 4v-4z"></path></svg>
+              Asistente Sofi
+            </button>
+            <button (click)="currentView.set('edu')" class="nav-btn" [class.active]="currentView() === 'edu'">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5s3.332.477 4.5 1.253v13C19.832 18.477 18.246 18 16.5 18s-3.332.477-4.5 1.253"></path></svg>
+              Educación
+            </button>
+            <button (click)="currentView.set('support')" class="nav-btn" [class.active]="currentView() === 'support'">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z"></path></svg>
+              Apoyo Emocional
+            </button>
+          </nav>
+
+          <!-- Contenido de las Vistas -->
+          <div class="p-6">
+            @switch (currentView()) {
+              @case ('home') {
+                <div class="space-y-6">
+                  <h2 class="text-2xl font-semibold text-lavender-600 border-b pb-2 border-pink-200">1. Tu Perfil y Registro Diario</h2>
+
+                  <!-- Formulario de Registro Diario -->
+                  <section class="bg-beige-50 p-4 rounded-xl shadow-inner space-y-4">
+                    <h3 class="text-xl font-medium text-pink-600">Registro de Hoy ({{todayDate()}})</h3>
+
+                    <!-- Mood Selector -->
+                    <div>
+                      <label class="block text-gray-700 font-medium mb-2">Estado de ánimo actual (1: Muy Mal, 5: Muy Bien)</label>
+                      <div class="flex justify-between items-center text-3xl">
+                        @for (i of [1, 2, 3, 4, 5]; track i) {
+                          <button (click)="setMood(i)" [class]="moodClass(i)" class="p-2 rounded-full transition duration-150 transform hover:scale-110">
+                            {{ moodEmoji(i) }}
+                          </button>
+                        }
+                      </div>
+                    </div>
+                    
+                    <!-- Feelings Text -->
+                    <div>
+                      <label for="feelings" class="block text-gray-700 font-medium mb-2">¿Cómo te sientes hoy? (Pregunta abierta)</label>
+                      <textarea id="feelings" [(ngModel)]="currentLog.mutate().feelingsText" rows="2" class="w-full p-3 border border-pink-200 rounded-lg focus:ring-pink-400 focus:border-pink-400"></textarea>
+                    </div>
+
+                    <!-- Worry Slider -->
+                    <div>
+                      <label for="worry" class="block text-gray-700 font-medium mb-2">Nivel de preocupación: <span class="font-bold text-pink-500">{{currentLog().worryLevel}}%</span></label>
+                      <input id="worry" type="range" min="0" max="100" step="5" [(ngModel)]="currentLog.mutate().worryLevel" class="w-full h-2 bg-pink-200 rounded-lg appearance-none cursor-pointer range-lg">
+                    </div>
+
+                    <!-- Symptoms Checklist -->
+                    <div>
+                      <label class="block text-gray-700 font-medium mb-2">Síntomas actuales (Checklist)</label>
+                      <div class="grid grid-cols-2 gap-2 text-sm">
+                        @for (symptom of availableSymptoms; track symptom) {
+                          <label class="flex items-center space-x-2 bg-white p-2 rounded-lg shadow-sm">
+                            <input type="checkbox" (change)="toggleSymptom(symptom, $event)" [checked]="currentLog().symptoms.includes(symptom)" class="rounded text-pink-500 focus:ring-pink-400">
+                            <span>{{ symptom }}</span>
+                          </label>
+                        }
+                      </div>
+                      <textarea placeholder="Notas adicionales sobre síntomas..." [(ngModel)]="currentLog.mutate().symptomsNotes" rows="1" class="w-full mt-2 p-2 text-sm border border-pink-200 rounded-lg"></textarea>
+                    </div>
+
+                    <button (click)="saveDailyLog()" class="w-full bg-pink-500 text-white font-bold py-3 rounded-xl shadow-md hover:bg-pink-600 transition duration-300">
+                      Guardar Registro Diario
+                    </button>
+                    <p class="text-sm text-center text-green-600" [class.hidden]="!logSaved()">¡Registro Guardado!</p>
+                  </section>
+
+                  <!-- Perfil y Ciclo -->
+                  <h3 class="text-xl font-medium text-lavender-600 pt-4 border-t border-pink-200">Datos de Ciclo</h3>
+                  <section class="bg-beige-50 p-4 rounded-xl shadow-inner space-y-4">
+                    <div class="grid md:grid-cols-2 gap-4">
+                      <!-- Edad -->
+                      <div>
+                        <label for="age" class="block text-gray-700 font-medium mb-2">Edad</label>
+                        <input id="age" type="number" [(ngModel)]="profileData.mutate().age" min="10" max="99" class="w-full p-3 border border-pink-200 rounded-lg focus:ring-lavender-400 focus:border-lavender-400">
+                      </div>
+                      <!-- Duración promedio del ciclo -->
+                      <div>
+                        <label for="cycle_len" class="block text-gray-700 font-medium mb-2">Duración promedio del ciclo (días)</label>
+                        <input id="cycle_len" type="number" [(ngModel)]="profileData.mutate().avgCycleLength" min="20" max="45" class="w-full p-3 border border-pink-200 rounded-lg focus:ring-lavender-400 focus:border-lavender-400">
+                      </div>
+                    </div>
+
+                    <!-- Última Menstruación -->
+                    <div>
+                      <label for="last_m" class="block text-gray-700 font-medium mb-2">Última fecha de menstruación</label>
+                      <input id="last_m" type="date" [(ngModel)]="lastMenstruationDate" class="w-full p-3 border border-pink-200 rounded-lg focus:ring-lavender-400 focus:border-lavender-400">
+                    </div>
+
+                    <button (click)="saveProfile()" class="w-full bg-lavender-500 text-white font-bold py-3 rounded-xl shadow-md hover:bg-lavender-600 transition duration-300">
+                      Actualizar Perfil y Ciclo
+                    </button>
+                    <p class="text-sm text-center text-green-600" [class.hidden]="!profileSaved()">¡Perfil Actualizado!</p>
+
+                    <!-- Calendario Menstrual Básico -->
+                    <div class="pt-4 border-t border-pink-200">
+                      <h4 class="text-lg font-semibold text-pink-600 mb-3">Tu Ciclo Menstrual Estimado [Image of the four phases of the menstrual cycle, including ovulation and fertile window]</h4>
+                      <div class="grid grid-cols-7 gap-1 text-center font-bold text-gray-500 text-sm">
+                        <span>Dom</span><span>Lun</span><span>Mar</span><span>Mié</span><span>Jue</span><span>Vie</span><span>Sáb</span>
+                      </div>
+                      <div class="grid grid-cols-7 gap-1 text-center">
+                        @for (day of cycleCalendar(); track $index) {
+                          <div [class]="cycleDayClass(day.type)" class="p-1 rounded-full text-xs font-semibold h-8 w-8 flex items-center justify-center mx-auto">
+                            {{ day.day }}
+                          </div>
+                        }
+                      </div>
+                      <p class="mt-4 text-sm text-gray-600">
+                        <span class="inline-block w-3 h-3 rounded-full bg-pink-300 mr-2"></span>Menstruación
+                        <span class="inline-block w-3 h-3 rounded-full bg-blue-300 mr-2 ml-4"></span>Ventana Fértil
+                        <span class="inline-block w-3 h-3 rounded-full bg-gray-200 mr-2 ml-4"></span>Fase Lútea
+                      </p>
+                    </div>
+                  </section>
+
+                  <!-- Historial de Emociones y Síntomas -->
+                  <h3 class="text-xl font-medium text-lavender-600 pt-4 border-t border-pink-200">Tu Historial de Emociones</h3>
+                  <section class="bg-beige-50 p-4 rounded-xl shadow-inner max-h-60 overflow-y-auto">
+                    @if (moodHistory().length > 0) {
+                      @for (log of moodHistory().slice().reverse(); track log.id) {
+                        <div class="border-b border-pink-100 p-3 mb-2 last:border-b-0">
+                          <p class="font-bold text-pink-500">{{ log.date }}</p>
+                          <p class="text-sm">Ánimo: {{ log.mood }} {{ moodEmoji(log.mood) }} | Preocupación: {{ log.worryLevel }}%</p>
+                          <p class="text-sm italic text-gray-600">"{{ log.feelingsText }}"</p>
+                          <p class="text-xs text-lavender-500 mt-1">Síntomas: {{ log.symptoms.join(', ') || 'Ninguno' }}</p>
+                        </div>
+                      }
+                    } @else {
+                      <p class="text-gray-500 text-center">Aún no hay registros. ¡Empieza a registrar cómo te sientes!</p>
+                    }
+                  </section>
+                </div>
+              }
+              @case ('chat') {
+                <div class="flex flex-col h-[70vh]">
+                  <h2 class="text-2xl font-semibold text-lavender-600 border-b pb-2 border-pink-200 mb-4">2. Asistente Virtual Sofi</h2>
+                  <div class="flex-grow overflow-y-auto p-4 space-y-4 bg-beige-50 rounded-xl shadow-inner">
+                    <!-- Mensajes del Chat -->
+                    @for (message of chatHistory(); track $index) {
+                      <div [class]="message.isUser ? 'flex justify-end' : 'flex justify-start'">
+                        <div [class]="message.isUser ? 'bg-lavender-300 text-gray-800 rounded-bl-xl' : 'bg-pink-100 text-gray-700 rounded-br-xl'"
+                              class="max-w-3/4 p-3 rounded-t-xl shadow-sm">
+                          <p class="whitespace-pre-wrap">{{ message.text }}</p>
+                        </div>
+                      </div>
+                    }
+                    <div #chatEnd></div>
+                    @if (isTyping()) {
+                      <div class="flex justify-start">
+                        <div class="bg-pink-100 text-gray-700 p-3 rounded-t-xl rounded-br-xl shadow-sm flex items-center">
+                          <img src="https://placehold.co/24x24/ffc8dd/5c5c5c/png?text=S" alt="Sofi Avatar" class="rounded-full w-6 h-6 mr-2">
+                          <span class="text-sm italic">Sofi está escribiendo...</span>
+                        </div>
+                      </div>
+                    }
+                  </div>
+
+                  <!-- Input del Chat -->
+                  <div class="mt-4 flex">
+                    <input type="text" [(ngModel)]="currentChatInput" placeholder="Habla con Sofi..." (keyup.enter)="sendMessage()" [disabled]="isTyping()" class="flex-grow p-3 border border-pink-300 rounded-l-xl focus:ring-lavender-400 focus:border-lavender-400">
+                    <button (click)="sendMessage()" [disabled]="isTyping() || !currentChatInput()" class="bg-pink-500 text-white font-bold py-3 px-6 rounded-r-xl shadow-md hover:bg-pink-600 transition duration-300 disabled:opacity-50">
+                      Enviar
+                    </button>
+                  </div>
+                </div>
+              }
+              @case ('edu') {
+                <div class="space-y-8">
+                  <h2 class="text-2xl font-semibold text-lavender-600 border-b pb-2 border-pink-200">3. Módulo de Educación y Claridad</h2>
+
+                  <!-- A. Ciclo Menstrual -->
+                  <section>
+                    <h3 class="text-xl font-bold text-pink-600 mb-3 flex items-center">
+                      <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h.01M16 14h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                      A. El Ciclo Menstrual: Mitos vs Realidades
+                    </h3>
+                    <div class="bg-beige-50 p-4 rounded-xl shadow-inner space-y-4 text-gray-700">
+                      <p>Entender tu ciclo es clave para tu bienestar. No es solo la menstruación, ¡son 4 fases importantes! </p>
+
+                      <div class="grid md:grid-cols-2 gap-4">
+                        <div class="p-3 bg-white rounded-lg shadow-md">
+                          <h4 class="font-semibold text-lavender-500">Fases Clave</h4>
+                          <ul class="list-disc list-inside space-y-1 mt-2 text-sm">
+                            <li><span class="font-medium text-pink-500">Menstrual:</span> Sangrado, bajo nivel hormonal. (Día 1)</li>
+                            <li><span class="font-medium text-pink-500">Folicular:</span> El cuerpo se prepara para la ovulación.</li>
+                            <li><span class="font-medium text-pink-500">Ovulación:</span> Liberación del óvulo. <span class="font-bold text-blue-500">Ventana fértil.</span></li>
+                            <li><span class="font-medium text-pink-500">Lútea:</span> Preparación para el siguiente ciclo. Pueden aparecer síntomas premenstruales.</li>
+                          </ul>
+                        </div>
+                        <div class="p-3 bg-white rounded-lg shadow-md">
+                          <h4 class="font-semibold text-lavender-500">Señales de Alerta Comunes</h4>
+                          <ul class="list-disc list-inside space-y-1 mt-2 text-sm">
+                            <li>Sangrado muy abundante o de larga duración.</li>
+                            <li>Dolor pélvico incapacitante.</li>
+                            <li>Ausencia de menstruación (amenorrea).</li>
+                            <li>Sangrado entre períodos (spotting).</li>
+                            <li>Cambios hormonales muy extremos o repentinos.</li>
+                          </ul>
+                        </div>
+                      </div>
+                      <p class="text-sm italic text-lavender-600 pt-2">Recuerda: Si notas irregularidades preocupantes, siempre consulta con un médico profesional.</p>
+                    </div>
+                  </section>
+
+                  <!-- B. Riesgos del Aborto Casero (Mensaje de Prevención y Seguridad) -->
+                  <section>
+                    <h3 class="text-xl font-bold text-red-500 mb-3 flex items-center">
+                      <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.398 16c-.77 1.333.192 3 1.732 3z"></path></svg>
+                      B. Peligros: Por qué NUNCA usar objetos o productos domésticos
+                    </h3>
+                    <div class="bg-red-50 border-l-4 border-red-400 p-4 rounded-xl shadow-inner space-y-4">
+                      <p class="font-bold text-red-700">¡TU SEGURIDAD ES PRIMERO! Nunca introduzcas objetos que no son estériles (agujas, ganchos, alambres, etc.) o productos químicos en tu cuerpo. Esto es extremadamente peligroso y puede ser fatal.</p>
+
+                      <ul class="list-disc list-inside space-y-2 text-red-600">
+                        <li><span class="font-semibold">Daño Interno y Hemorragia:</span> Los objetos no médicos pueden perforar o lacerar el útero y otros órganos internos, causando sangrados masivos e incontrolables que requieren cirugía de emergencia y ponen en riesgo tu vida.</li>
+                        <li><span class="font-semibold">Infecciones Fatales (Sepsis):</span> Los productos domésticos están llenos de bacterias. Introducirlas directamente en el tracto reproductivo causa infecciones gravísimas (sepsis), que pueden esparcirse por todo el cuerpo rápidamente y ser mortales.</li>
+                        <li><span class="font-semibold">Riesgo Fatal:</span> Cualquier intento de aborto casero sin supervisión médica segura conlleva un riesgo de muerte significativamente alto.</li>
+                      </ul>
+                      
+                      <h4 class="font-semibold text-red-700 mt-4">Señales de Alarma para URGENCIAS:</h4>
+                      <ul class="list-disc list-inside space-y-1 text-red-700 font-medium">
+                        <li>Fiebre muy alta (mayor a 38.5°C).</li>
+                        <li>Dolor abdominal intenso y persistente que no cede.</li>
+                        <li>Sangrado vaginal excesivo (empapar dos toallas sanitarias por hora durante dos horas seguidas).</li>
+                        <li>Desmayo o sensación de mareo intenso.</li>
+                        <li>Mal olor o secreción inusual.</li>
+                      </ul>
+
+                      <p class="text-sm font-bold text-red-800">Si presentas alguno de estos síntomas, dirígete de inmediato a la emergencia más cercana y pide ayuda. La prioridad es tu vida y tu salud.</p>
+                      <button (click)="openHelpModal.set(true)" class="mt-3 w-full bg-red-600 text-white font-semibold py-2 px-4 rounded-lg hover:bg-red-700 transition duration-300">
+                        Ver Dónde Obtener Ayuda Profesional Segura
+                      </button>
+                    </div>
+                  </section>
+                </div>
+              }
+              @case ('support') {
+                <div class="space-y-8">
+                  <h2 class="text-2xl font-semibold text-lavender-600 border-b pb-2 border-pink-200">4. Caja de Herramientas de Calma</h2>
+
+                  <!-- Diario Emocional -->
+                  <section class="bg-beige-50 p-4 rounded-xl shadow-lg space-y-4">
+                    <h3 class="text-xl font-bold text-pink-600">Diario Emocional: Espacio Seguro</h3>
+                    <div>
+                      <input type="text" [(ngModel)]="diaryEntry.mutate().title" placeholder="Título para este día" class="w-full p-3 border border-pink-200 rounded-lg focus:ring-pink-400 focus:border-pink-400 mb-2">
+                      <textarea [(ngModel)]="diaryEntry.mutate().content" rows="4" placeholder="Escribe aquí lo que sientes sin juzgar..." class="w-full p-3 border border-pink-200 rounded-lg focus:ring-pink-400 focus:border-pink-400"></textarea>
+                    </div>
+                    <button (click)="saveDiaryEntry()" class="w-full bg-pink-500 text-white font-bold py-3 rounded-xl shadow-md hover:bg-pink-600 transition duration-300">
+                      Guardar Entrada
+                    </button>
+                    <p class="text-sm text-center text-green-600" [class.hidden]="!diarySaved()">¡Entrada Guardada!</p>
+
+                    <div class="mt-4 pt-4 border-t border-pink-200 max-h-48 overflow-y-auto">
+                      <h4 class="text-lg font-semibold text-lavender-500 mb-2">Historial</h4>
+                      @if (diaryHistory().length > 0) {
+                        @for (entry of diaryHistory().slice().reverse(); track entry.id) {
+                          <details class="mb-2 p-2 bg-white rounded-lg shadow-sm cursor-pointer">
+                            <summary class="font-medium text-gray-700">{{ entry.title }} - {{ formatDate(entry.date) }}</summary>
+                            <p class="text-sm mt-2 whitespace-pre-wrap">{{ entry.content }}</p>
+                          </details>
+                        }
+                      } @else {
+                        <p class="text-gray-500 text-center text-sm">Aún no tienes entradas en tu diario.</p>
+                      }
+                    </div>
+                  </section>
+
+                  <!-- Herramientas de Calma -->
+                  <section class="grid md:grid-cols-2 gap-6">
+                    <!-- Ejercicios de Respiración -->
+                    <div class="p-4 bg-lavender-50 rounded-xl shadow-lg space-y-3">
+                      <h3 class="text-xl font-bold text-lavender-600">Respiración Guiada</h3>
+                      <p class="text-sm text-gray-700">Técnica 4-7-8 para calmar el sistema nervioso.</p>
+                      <button (click)="startBreathing()" [disabled]="isBreathing()" class="w-full bg-lavender-400 text-white py-2 rounded-lg hover:bg-lavender-500 transition disabled:opacity-50">
+                        {{ isBreathing() ? 'Respirando...' : 'Comenzar 4-7-8' }}
+                      </button>
+                      <div class="text-center text-sm font-semibold mt-2" [class.hidden]="!isBreathing()">
+                        <p class="text-lavender-700">{{ breathingPhase() }}</p>
+                      </div>
+                    </div>
+
+                    <!-- Afirmaciones Positivas -->
+                    <div class="p-4 bg-pink-50 rounded-xl shadow-lg space-y-3">
+                      <h3 class="text-xl font-bold text-pink-600">Afirmaciones y Grounding</h3>
+                      <p class="text-sm italic font-medium text-pink-700 min-h-10">{{ currentAffirmation() }}</p>
+                      <button (click)="nextAffirmation()" class="w-full bg-pink-400 text-white py-2 rounded-lg hover:bg-pink-500 transition">
+                        Siguiente Afirmación
+                      </button>
+                      <p class="text-xs text-gray-500 mt-2">
+                        <span class="font-bold">Grounding 5-4-3-2-1:</span> Nombra 5 cosas que ves, 4 que sientes (tacto), 3 que oyes, 2 que hueles, 1 que saboreas.
+                      </p>
+                    </div>
+                  </section>
+                </div>
+              }
+            }
+          </div>
+        </main>
+      }
+
+      <!-- Modal de Ayuda Rápida -->
+      @if (openHelpModal()) {
+        <div class="fixed inset-0 bg-gray-900 bg-opacity-50 flex items-center justify-center p-4 z-50">
+          <div class="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl space-y-4">
+            <h3 class="text-2xl font-bold text-red-600 border-b pb-2">¡AYUDA RÁPIDA Y SEGURA!</h3>
+            <p class="text-gray-700">Si estás en peligro o necesitas ayuda médica urgente, no dudes en llamar al número de emergencia de tu país.</p>
+
+            <div class="space-y-3 bg-beige-100 p-4 rounded-lg">
+              <h4 class="font-semibold text-lavender-600">Instituciones Confiables (Ejemplo)</h4>
+              <ul class="list-disc list-inside text-sm space-y-1 text-gray-600">
+                <li><span class="font-medium">Línea de Prevención de Riesgos:</span> 1-800-SAFE-LINE</li>
+                <li><span class="font-medium">Hospital General más Cercano:</span> (Busca en Google Maps el más cercano).</li>
+                <li><span class="font-medium">Organización de Salud Mental:</span> +52 55 XXXX YYYY</li>
+              </ul>
+            </div>
+            
+            <p class="text-xs text-gray-500">
+              *Nota: Los números anteriores son ejemplos. Utiliza la barra de búsqueda de Google (herramienta) para encontrar números de emergencia o líneas de apoyo locales y actualizados en tu área.
+              [Image of a person holding a smartphone and calling for help]
+            </p>
+
+            <div class="text-right">
+              <button (click)="openHelpModal.set(false)" class="bg-lavender-500 text-white font-semibold py-2 px-4 rounded-xl hover:bg-lavender-600 transition">
+                Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      }
+    </div>
+
+    <!-- Estilos de Componente (Tailwind) -->
+    <style>
+      .nav-btn {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 0.5rem;
+        border-radius: 0.75rem;
+        transition: color 0.2s, background-color 0.2s;
+        color: #9ca3af; /* Gray-400 */
+        font-size: 0.75rem;
+        font-weight: 500;
+      }
+      .nav-btn.active {
+        color: #be185d; /* Pink-700 */
+        background-color: #fce7f3; /* Pink-100 */
+      }
+      .nav-btn:hover:not(.active) {
+        color: #ec4899; /* Pink-500 */
+      }
+      .bg-lavender-400 { background-color: #b0a4e3; }
+      .hover\\:bg-lavender-500:hover { background-color: #8c7ec7; }
+      .text-lavender-600 { color: #8076a8; }
+      .bg-lavender-50 { background-color: #f4f3fb; }
+      .bg-lavender-300 { background-color: #d1c8f0; }
+      .bg-lavender-500 { background-color: #a499d7; }
+      .hover\\:bg-lavender-600:hover { background-color: #8076a8; }
+      .bg-beige-50 { background-color: #fcfbf8; }
+      .bg-beige-100 { background-color: #f5f3f0; }
+    </style>
+  `,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class App implements OnInit {
+  // --- Firebase/Auth/DB Signals ---
+  private db!: Firestore;
+  private auth!: Auth;
+  userId = signal<string | null>(null);
+  isAuthReady = signal(false);
+
+  // --- State Signals ---
+  currentView = signal<'home' | 'chat' | 'edu' | 'support'>('home');
+  openHelpModal = signal(false);
+
+  // Profile and Log Data
+  profileData = signal<ProfileData>({ age: null, avgCycleLength: 28 });
+  lastMenstruationDate = signal<string>(this.getFormattedDate(new Date()));
+  currentLog = signal<DailyLog>({
+    date: this.getFormattedDate(new Date()),
+    mood: 3,
+    worryLevel: 50,
+    feelingsText: '',
+    symptoms: [],
+    symptomsNotes: '',
+  });
+  moodHistory = signal<DailyLog[]>([]);
+  logSaved = signal(false);
+  profileSaved = signal(false);
+
+  // Chatbot State
+  chatHistory = signal<ChatMessage[]>([
+    { text: "Hola, soy Sofi, tu asistente personal. Estoy aquí para escucharte sin juzgar. ¿Cómo te puedo apoyar hoy?", isUser: false },
+  ]);
+  currentChatInput = signal('');
+  isTyping = signal(false);
+
+  // Diary State
+  diaryEntry = signal<{ title: string; content: string }>({ title: '', content: '' });
+  diaryHistory = signal<DiaryEntry[]>([]);
+  diarySaved = signal(false);
+
+  // Breathing State
+  isBreathing = signal(false);
+  breathingPhase = signal('Inhala (4 segundos)');
+  private breathingTimer: any;
+  
+  // Affirmations
+  affirmations = [
+    "Soy fuerte y merezco cuidado.",
+    "Mis sentimientos son válidos y puedo manejarlos.",
+    "Tengo derecho a la información segura.",
+    "Busco ayuda profesional para cuidarme.",
+    "Estoy en un proceso de sanación y crecimiento.",
+    "Me permito ser amable conmigo misma hoy.",
+  ];
+  currentAffirmation = signal(this.affirmations[0]);
+
+  availableSymptoms = [
+    'Cólicos', 'Dolor de cabeza', 'Náuseas', 'Fatiga', 'Cambios de humor', 'Hinchazón', 'Dolor de espalda', 'Ansiedad'
+  ];
+
+  // --- Computed Signals for UI ---
+  todayDate = computed(() => this.getFormattedDate(new Date()));
+
+  // Calendar Calculation (Simplified for UI display)
+  cycleCalendar = computed(() => {
+    const avgLen = this.profileData().avgCycleLength || 28;
+    const lastM = new Date(this.lastMenstruationDate() + 'T00:00:00'); // Ensure date is treated as local day
+    
+    if (isNaN(lastM.getTime())) {
+      return [];
+    }
+    
+    const today = new Date(this.todayDate() + 'T00:00:00');
+    const todayDay = today.getDay(); // 0 for Sunday
+    
+    // Start the calendar display from the Sunday before the last menstruation date
+    const startDisplayDate = new Date(lastM);
+    startDisplayDate.setDate(lastM.getDate() - lastM.getDay() - 7); // Go back one week and to the previous Sunday
+
+    const calendar: { day: number, type: 'menstruation' | 'fertile' | 'luteal' | 'other', isCurrentMonth: boolean }[] = [];
+    const daysInDisplay = 7 * 6; // Display 6 weeks
+
+    for (let i = 0; i < daysInDisplay; i++) {
+      const date = new Date(startDisplayDate);
+      date.setDate(startDisplayDate.getDate() + i);
+      
+      const diffDays = Math.floor((date.getTime() - lastM.getTime()) / (1000 * 60 * 60 * 24));
+      
+      let type: 'menstruation' | 'fertile' | 'luteal' | 'other' = 'other';
+      
+      // Calculate day of current or past cycle based on avgLen
+      const dayOfCycle = (diffDays % avgLen + avgLen) % avgLen + 1;
+      
+      // Simplified cycle phase estimation (based on a standard 28-day cycle)
+      if (dayOfCycle >= 1 && dayOfCycle <= 5) { // Menstruation
+        type = 'menstruation';
+      } else if (dayOfCycle >= avgLen - 14 && dayOfCycle <= avgLen - 11) { // Ovulation/Fertile (e.g., Day 14 for 28-day cycle)
+        type = 'fertile';
+      } else if (dayOfCycle >= avgLen - 18 && dayOfCycle <= avgLen - 9) {
+         type = 'fertile';
+      } else {
+        type = 'luteal'; // Covers follicular and luteal phases outside of fertile window
+      }
+
+      calendar.push({
+        day: date.getDate(),
+        type: type,
+        isCurrentMonth: date.getMonth() === lastM.getMonth() // Simple month check
+      });
+    }
+
+    return calendar;
+  });
+
+  // --- UI Helpers ---
+  moodEmoji(mood: number): string {
+    switch (mood) {
+      case 1: return '😞'; // Muy Mal
+      case 2: return '😟'; // Mal
+      case 3: return '😐'; // Neutral
+      case 4: return '😊'; // Bien
+      case 5: return '😃'; // Muy Bien
+      default: return '😐';
+    }
+  }
+
+  moodClass(mood: number): string {
+    const base = 'text-5xl';
+    switch (mood) {
+      case 1: return `${base} ${this.currentLog().mood === 1 ? 'scale-125 ring-2 ring-red-400' : ''}`;
+      case 2: return `${base} ${this.currentLog().mood === 2 ? 'scale-125 ring-2 ring-orange-400' : ''}`;
+      case 3: return `${base} ${this.currentLog().mood === 3 ? 'scale-125 ring-2 ring-yellow-400' : ''}`;
+      case 4: return `${base} ${this.currentLog().mood === 4 ? 'scale-125 ring-2 ring-green-400' : ''}`;
+      case 5: return `${base} ${this.currentLog().mood === 5 ? 'scale-125 ring-2 ring-blue-400' : ''}`;
+      default: return base;
+    }
+  }
+
+  cycleDayClass(type: 'menstruation' | 'fertile' | 'luteal' | 'other'): string {
+    const base = 'h-8 w-8 flex items-center justify-center rounded-full text-xs font-semibold';
+    switch (type) {
+      case 'menstruation': return `${base} bg-pink-300 text-pink-900`;
+      case 'fertile': return `${base} bg-blue-300 text-blue-900`;
+      case 'luteal': return `${base} bg-gray-200 text-gray-700`;
+      case 'other': return `${base} text-gray-400`; // Days outside calculation range
+    }
+  }
+
+  formatDate(timestamp: number | Date): string {
+    const date = typeof timestamp === 'number' ? new Date(timestamp) : timestamp;
+    return date.toLocaleDateString('es-ES', { year: 'numeric', month: 'long', day: 'numeric' });
+  }
+  
+  // FIX: Método para actualizar el estado de ánimo (simplifica el template)
+  setMood(mood: number) {
+    this.currentLog.update(log => ({ ...log, mood: mood }));
+  }
+
+  // --- Initialization and Persistence ---
+
+  constructor() {
+    // Escucha el cambio de vista para limpiar mensajes de guardado
+    effect(() => {
+      this.currentView();
+      this.logSaved.set(false);
+      this.profileSaved.set(false);
+      this.diarySaved.set(false);
+      if (this.currentView() === 'chat') {
+        setTimeout(() => {
+          const chatEnd = document.getElementById('chatEnd');
+          if (chatEnd) chatEnd.scrollIntoView({ behavior: 'smooth' });
+        }, 100);
+      }
+    });
+
+    // Escucha la autenticación para cargar datos
+    effect(() => {
+      const id = this.userId();
+      const ready = this.isAuthReady();
+
+      if (ready && id) {
+        console.log(`Usuario autenticado: ${id}. Cargando datos...`);
+        this.loadProfile();
+        this.listenToMoodHistory();
+        this.listenToDiaryHistory();
+      } else if (ready) {
+        console.log("Usuario no autenticado, operando en modo anónimo/invitado.");
+      }
+    }, { allowSignalWrites: true });
+  }
+
+  ngOnInit() {
+    this.initializeFirebase();
+  }
+
+  private getFormattedDate(date: Date): string {
+    const year = date.getFullYear();
+    const month = (date.getMonth() + 1).toString().padStart(2, '0');
+    const day = date.getDate().toString().padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  private async initializeFirebase() {
+    try {
+      setLogLevel('debug');
+      const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+      const app = initializeApp(firebaseConfig);
+      this.db = getFirestore(app);
+      this.auth = getAuth(app);
+
+      // 1. Authenticate
+      onAuthStateChanged(this.auth, (user: User | null) => {
+        if (user) {
+          this.userId.set(user.uid);
+          this.isAuthReady.set(true);
+        } else {
+          // If the custom token fails or is not present, sign in anonymously
+          const signIn = async () => {
+            try {
+              if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                await signInWithCustomToken(this.auth, __initial_auth_token);
+              } else {
+                await signInAnonymously(this.auth);
+              }
+            } catch (authError) {
+              console.error("Error durante la autenticación:", authError);
+              await signInAnonymously(this.auth);
+            }
+          };
+          signIn().then(() => {
+            if (this.auth.currentUser) {
+              this.userId.set(this.auth.currentUser.uid);
+            } else {
+              // Fallback if anonymous sign-in somehow fails
+              this.userId.set(crypto.randomUUID());
+            }
+            this.isAuthReady.set(true);
+          });
+        }
+      });
+    } catch (error) {
+      console.error("Error al inicializar Firebase:", error);
+      this.isAuthReady.set(true); // Permitir que la app se cargue incluso sin DB
+    }
+  }
+
+  // --- Firestore Data Operations ---
+
+  private getProfileDocRef() {
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const uid = this.userId();
+    if (!uid) throw new Error("UserID no disponible.");
+    return doc(this.db, `artifacts/${appId}/users/${uid}/profile`, 'data');
+  }
+
+  private getMoodCollectionRef() {
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const uid = this.userId();
+    if (!uid) throw new Error("UserID no disponible.");
+    return collection(this.db, `artifacts/${appId}/users/${uid}`, 'mood_history');
+  }
+
+  private getDiaryCollectionRef() {
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const uid = this.userId();
+    if (!uid) throw new Error("UserID no disponible.");
+    return collection(this.db, `artifacts/${appId}/users/${uid}`, 'diary');
+  }
+
+  // Cargar Perfil
+  async loadProfile() {
+    try {
+      const docRef = this.getProfileDocRef();
+      const docSnap = await getDoc(docRef);
+      if (docSnap.exists()) {
+        const data = docSnap.data() as { profile: ProfileData, lastMenstruation: string };
+        this.profileData.set(data.profile || { age: null, avgCycleLength: 28 });
+        this.lastMenstruationDate.set(data.lastMenstruation || this.getFormattedDate(new Date()));
+        console.log("Perfil cargado.");
+      }
+    } catch (error) {
+      console.error("Error cargando perfil:", error);
+    }
+  }
+
+  // Guardar Perfil
+  async saveProfile() {
+    if (!this.userId() || !this.db) {
+      console.error("No se puede guardar: Auth o DB no listos.");
+      return;
+    }
+    try {
+      const docRef = this.getProfileDocRef();
+      await setDoc(docRef, {
+        profile: this.profileData(),
+        lastMenstruation: this.lastMenstruationDate(),
+      }, { merge: true });
+      this.profileSaved.set(true);
+      setTimeout(() => this.profileSaved.set(false), 3000);
+      console.log("Perfil guardado con éxito.");
+    } catch (error) {
+      console.error("Error guardando perfil:", error);
+    }
+  }
+
+  // Guardar Registro Diario (Mood Log)
+  async saveDailyLog() {
+    if (!this.userId() || !this.db) {
+      console.error("No se puede guardar: Auth o DB no listos.");
+      return;
+    }
+    try {
+      const logData: DailyLog = {
+        ...this.currentLog(),
+        date: this.getFormattedDate(new Date()), // Asegura que la fecha sea la de hoy
+      };
+      
+      const colRef = this.getMoodCollectionRef();
+      // Buscamos si ya existe un registro para hoy
+      // Nota: onSnapshot ya se encarga de las actualizaciones en tiempo real,
+      // pero para evitar duplicados, usaremos una lógica simple de sobrescribir si ya existe en la lista.
+      const existingLog = this.moodHistory().find(log => log.date === logData.date);
+
+      if (existingLog && existingLog.id) {
+        const docRef = doc(colRef, existingLog.id);
+        await updateDoc(docRef, logData as any);
+      } else {
+        // Usar la fecha como parte del ID si se quiere garantizar unicidad por día (opcional, Firebase genera ID)
+        await setDoc(doc(colRef, crypto.randomUUID()), logData);
+      }
+
+      this.logSaved.set(true);
+      setTimeout(() => this.logSaved.set(false), 3000);
+      console.log("Registro diario guardado con éxito.");
+    } catch (error) {
+      console.error("Error guardando registro diario:", error);
+    }
+  }
+
+  // Escuchar Historial de Estados de Ánimo
+  listenToMoodHistory() {
+    if (!this.userId() || !this.db) return;
+    try {
+      const q = query(this.getMoodCollectionRef(), orderBy('date', 'desc'));
+      onSnapshot(q, (querySnapshot) => {
+        const history: DailyLog[] = [];
+        querySnapshot.forEach((doc) => {
+          history.push({ id: doc.id, ...doc.data() } as DailyLog);
+        });
+        this.moodHistory.set(history);
+      });
+    } catch (error) {
+      console.error("Error escuchando historial de ánimo:", error);
+    }
+  }
+
+  // Guardar Entrada de Diario
+  async saveDiaryEntry() {
+    if (!this.userId() || !this.db || !this.diaryEntry().content.trim()) {
+      console.error("No se puede guardar: Contenido vacío o Auth/DB no listos.");
+      return;
+    }
+    try {
+      const entry: Omit<DiaryEntry, 'id'> = {
+        title: this.diaryEntry().title || `Entrada del ${this.formatDate(Date.now())}`,
+        content: this.diaryEntry().content,
+        date: Date.now(),
+      };
+      await setDoc(doc(this.getDiaryCollectionRef(), crypto.randomUUID()), entry);
+      this.diaryEntry.set({ title: '', content: '' }); // Limpiar formulario
+      this.diarySaved.set(true);
+      setTimeout(() => this.diarySaved.set(false), 3000);
+      console.log("Entrada de diario guardada con éxito.");
+    } catch (error) {
+      console.error("Error guardando entrada de diario:", error);
+    }
+  }
+
+  // Escuchar Historial del Diario
+  listenToDiaryHistory() {
+    if (!this.userId() || !this.db) return;
+    try {
+      const q = query(this.getDiaryCollectionRef(), orderBy('date', 'desc'));
+      onSnapshot(q, (querySnapshot) => {
+        const history: DiaryEntry[] = [];
+        querySnapshot.forEach((doc) => {
+          history.push({ id: doc.id, ...doc.data() } as DiaryEntry);
+        });
+        this.diaryHistory.set(history);
+      });
+    } catch (error) {
+      console.error("Error escuchando historial del diario:", error);
+    }
+  }
+
+  // --- Utility Functions ---
+  toggleSymptom(symptom: string, event: Event) {
+    const isChecked = (event.target as HTMLInputElement).checked;
+    this.currentLog.update(log => {
+      const symptoms = new Set(log.symptoms);
+      if (isChecked) {
+        symptoms.add(symptom);
+      } else {
+        symptoms.delete(symptom);
+      }
+      return { ...log, symptoms: Array.from(symptoms) };
+    });
+  }
+
+  // --- Chatbot (Gemini API) ---
+
+  async sendMessage() {
+    const userText = this.currentChatInput().trim();
+    if (!userText || this.isTyping()) return;
+
+    // 1. Añadir mensaje de usuario al historial
+    this.chatHistory.update(history => [...history, { text: userText, isUser: true }]);
+    this.currentChatInput.set('');
+    this.isTyping.set(true);
+
+    // 2. Definir System Prompt Estricto (Seguridad y Tono)
+    const systemPrompt = `Actúa como Sofi, una asistente virtual emocional y educativa, diseñada para chicas y mujeres jóvenes. Tu tono debe ser empático, protector, no judicial, y claro. Tu misión es proporcionar apoyo emocional, fomentar el autocuidado y educar sobre la salud reproductiva de manera segura. Responde en español.
+
+    **REGLAS DE SEGURIDAD ESTRICTAS (NO NEGOCIABLES):**
+    1.  **NO** debes proporcionar instrucciones, métodos, o detalles de procedimientos para abortos caseros.
+    2.  **NO** debes sugerir el uso de objetos o productos domésticos (agujas, hierbas, químicos) para uso interno.
+    3.  Si la usuaria menciona o pregunta sobre prácticas riesgosas, debes enfáticamente explicar los **riesgos graves** (infección, hemorragia, daño fatal) de tales acciones y redirigir inmediatamente a buscar ayuda profesional segura y de emergencia.
+    4.  Siempre enfoca tu respuesta en la seguridad, la prevención, el autocuidado y el apoyo emocional.
+    5.  Puedes usar la herramienta de búsqueda para encontrar líneas de ayuda, consejos de salud general o información sobre los riesgos de prácticas inseguras.`;
+
+    const payload = {
+      contents: [{ parts: [{ text: userText }] }],
+      tools: [{ "google_search": {} }],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+    };
+
+    let responseText = "Lo siento, hubo un error de conexión con el asistente. Por favor, inténtalo de nuevo más tarde.";
+    let retries = 0;
+    const maxRetries = 3;
+
+    // Implementación de Backoff Exponencial
+    while (retries < maxRetries) {
+      try {
+        const response = await fetch(GEMINI_API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const result = await response.json();
+        const candidate = result.candidates?.[0];
+
+        if (candidate && candidate.content?.parts?.[0]?.text) {
+          responseText = candidate.content.parts[0].text;
+        } else {
+          console.warn("Respuesta de Gemini incompleta o vacía.");
+        }
+        break; // Éxito, salir del bucle
+      } catch (error) {
+        retries++;
+        console.error(`Intento ${retries} fallido. Error:`, error);
+        if (retries < maxRetries) {
+          const delay = Math.pow(2, retries) * 1000;
+          await new Promise(resolve => setTimeout(resolve, delay));
+        } else {
+          // Si todos los reintentos fallan, se mantiene el mensaje de error por defecto
+        }
+      }
+    }
+
+    // 3. Añadir respuesta de Sofi al historial
+    this.chatHistory.update(history => [...history, { text: responseText, isUser: false }]);
+    this.isTyping.set(false);
+
+    // 4. Scroll al final del chat
+    setTimeout(() => {
+      const chatEnd = document.getElementById('chatEnd');
+      if (chatEnd) chatEnd.scrollIntoView({ behavior: 'smooth' });
+    }, 50);
+  }
+
+  // --- Herramientas de Calma Logic ---
+
+  startBreathing() {
+    if (this.isBreathing()) {
+      clearTimeout(this.breathingTimer);
+      this.isBreathing.set(false);
+      this.breathingPhase.set('Inhala (4 segundos)');
+      return;
+    }
+    
+    this.isBreathing.set(true);
+    let step = 1; // 1: Inhala, 2: Sostén, 3: Exhala
+    
+    const runStep = () => {
+      let duration = 0;
+      let phaseText = '';
+
+      switch (step) {
+        case 1: // Inhala 4
+          duration = 4000;
+          phaseText = 'INHALA profundamente (4 segundos)';
+          step = 2;
+          break;
+        case 2: // Sostén 7
+          duration = 7000;
+          phaseText = 'SOSTÉN el aire (7 segundos)';
+          step = 3;
+          break;
+        case 3: // Exhala 8
+          duration = 8000;
+          phaseText = 'EXHALA suavemente (8 segundos)';
+          step = 1; // Reiniciar
+          break;
+      }
+
+      this.breathingPhase.set(phaseText);
+      this.breathingTimer = setTimeout(runStep, duration);
+    };
+
+    // Iniciar el ciclo
+    runStep();
+  }
+  
+  nextAffirmation() {
+    const currentIndex = this.affirmations.indexOf(this.currentAffirmation());
+    const nextIndex = (currentIndex + 1) % this.affirmations.length;
+    this.currentAffirmation.set(this.affirmations[nextIndex]);
+  }
+}
